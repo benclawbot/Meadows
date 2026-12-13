@@ -1,4 +1,7 @@
 # Meadows
+
+![Salt Meadow · Project House](assets/project-house-cover.webp)
+
 Flower style game, meditate with the wind!
 
 ## Salt Meadow
