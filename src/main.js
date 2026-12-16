@@ -69,12 +69,17 @@ let motionReading = null;
 let motionAngle = 0;
 let recalibratingTilt = false;
 let tiltAttempt = 0;
+let tiltTimer;
+let tiltDeadline = 0;
+let waitingForTilt = false;
+let pendingFrame = null;
 let pointerId = null;
 let anchor = null;
 let pointer = [0, 0];
 let gust = false;
 let gustPointer = null;
 const keys = new Set();
+const steeringKey = key => key.length === 1 ? key.toLowerCase() : key;
 const steerKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'a', 'd', 'w', 's', ' ']);
 
 function sayHint(message, seconds = 6) {
@@ -94,7 +99,7 @@ function renderInputMode() {
   byId('recenter').hidden = mode !== 'tilt';
   byId('reset-tilt').hidden = mode !== 'tilt';
   byId('change-input').hidden = !touchDevice;
-  byId('change-input').textContent = mode === 'tilt' ? 'Switch to touch' : 'Enable tilt';
+  byId('change-input').textContent = waitingForTilt ? 'Keep touch' : mode === 'tilt' ? 'Switch to touch' : 'Enable tilt';
   byId('pause-help').textContent = guidance();
 }
 
@@ -107,8 +112,12 @@ function resetInput() {
   keys.clear();
 }
 
-function useTouch(message = '') {
+function useTouch(message = '', retryOnReading = false) {
   tiltAttempt++;
+  window.clearTimeout(tiltTimer);
+  tiltTimer = undefined;
+  waitingForTilt = retryOnReading;
+  flight.steer = flight.rise = 0;
   motionReference = motionReading = null;
   recalibratingTilt = false;
   mode = 'touch';
@@ -120,12 +129,40 @@ function useTouch(message = '') {
   } else if (message) sayHint(message, 8);
 }
 
+// Keep one watchdog rather than scheduling a new timer on every sensor event.
+function watchTilt(delay) {
+  const deadline = performance.now() + delay;
+  if (deadline < tiltDeadline && tiltTimer !== undefined) {
+    window.clearTimeout(tiltTimer);
+    tiltTimer = undefined;
+  }
+  tiltDeadline = deadline;
+  if (tiltTimer === undefined) tiltTimer = window.setTimeout(checkTilt, delay);
+}
+
+function checkTilt() {
+  tiltTimer = undefined;
+  if (mode !== 'tilt') return;
+  const remaining = tiltDeadline - performance.now();
+  if (remaining > 0) tiltTimer = window.setTimeout(checkTilt, remaining);
+  else useTouch('Tilt paused. Drag to steer until the sensor returns.', true);
+}
+
 function currentAngle() {
   return screen.orientation?.angle ?? (Number.isFinite(window.orientation) ? window.orientation : 0);
 }
 
 window.addEventListener('deviceorientation', event => {
-  if (mode !== 'tilt' || !Number.isFinite(event.beta) || !Number.isFinite(event.gamma)) return;
+  if (!Number.isFinite(event.beta) || !Number.isFinite(event.gamma)) return;
+  if (waitingForTilt) {
+    // Don't steal a touch gesture. The first reading after release becomes neutral.
+    if (pointerId !== null || gustPointer !== null) return;
+    waitingForTilt = false;
+    mode = 'tilt';
+    renderInputMode();
+  }
+  if (mode !== 'tilt') return;
+  watchTilt(1250);
   motionReading = [event.beta, event.gamma];
   const angle = currentAngle();
   if (!motionReference || angle !== motionAngle) {
@@ -142,6 +179,7 @@ window.addEventListener('deviceorientation', event => {
 });
 
 async function useTilt() {
+  waitingForTilt = false;
   const attempt = ++tiltAttempt;
   const events = window.DeviceOrientationEvent;
   if (!window.isSecureContext || !events) {
@@ -163,11 +201,7 @@ async function useTilt() {
   resetInput();
   renderInputMode();
   if (playing) sayHint('Hold the phone comfortably to centre the breeze.');
-  window.setTimeout(() => {
-    if (attempt === tiltAttempt && mode === 'tilt' && !motionReference) {
-      useTouch('Touch steering is active. Drag to steer.');
-    }
-  }, 3500);
+  watchTilt(3500);
 }
 
 function startSound() {
@@ -178,6 +212,9 @@ function startSound() {
 }
 
 function sampleControl() {
+  if (mode === 'tilt' && performance.now() >= tiltDeadline) {
+    useTouch('Tilt paused. Drag to steer until the sensor returns.', true);
+  }
   const axisX = +keys.has('ArrowRight') + +keys.has('d') - +keys.has('ArrowLeft') - +keys.has('a');
   const axisY = +keys.has('ArrowUp') + +keys.has('w') - +keys.has('ArrowDown') - +keys.has('s');
   const axes = mode === 'tilt' && motionReference && motionReading
@@ -214,6 +251,8 @@ function resetMeadow(index) {
 function pauseFlight() {
   if (!playing) return;
   playing = false;
+  if (pendingFrame !== null) cancelAnimationFrame(pendingFrame);
+  pendingFrame = null;
   resetInput();
   music.pause();
   inputHelp.hidden = true;
@@ -227,6 +266,8 @@ function resumeFlight() {
   resetInput();
   if (paused.open) paused.close();
   playing = true;
+  previousTime = performance.now();
+  scheduleFrame();
   canvas.focus({ preventScroll: true });
   startSound();
 }
@@ -318,13 +359,14 @@ byId('sound').addEventListener('click', event => {
 });
 byId('change-input').addEventListener('click', () => {
   inputHelp.hidden = true;
-  if (mode === 'tilt') useTouch('Touch steering is active.');
+  if (mode === 'tilt' || waitingForTilt) useTouch('Touch steering is active.');
   else void useTilt();
 });
 function resetTilt() {
   if (mode !== 'tilt') return;
   motionReference = motionReading = null;
   recalibratingTilt = true;
+  watchTilt(3500);
   flight.steer = flight.rise = 0;
   const message = 'Hold the phone at your new neutral angle.';
   if (playing) sayHint(message);
@@ -397,15 +439,16 @@ canvas.addEventListener('pointerleave', () => {
 window.addEventListener('blur', resetInput);
 window.addEventListener('keydown', event => {
   if (!playing) return;
-  if (event.key === 'Escape' || event.key.toLowerCase() === 'p') {
+  const key = steeringKey(event.key);
+  if (key === 'Escape' || key === 'p') {
     event.preventDefault();
     pauseFlight();
-  } else if (!event.target.closest?.('button') && steerKeys.has(event.key)) {
+  } else if (!event.target.closest?.('button') && steerKeys.has(key)) {
     event.preventDefault();
-    keys.add(event.key);
+    keys.add(key);
   }
 });
-window.addEventListener('keyup', event => keys.delete(event.key));
+window.addEventListener('keyup', event => keys.delete(steeringKey(event.key)));
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) pauseFlight();
 });
@@ -450,8 +493,17 @@ function step(dt) {
 }
 
 let previousTime = performance.now();
+function scheduleFrame() {
+  if (pendingFrame === null) pendingFrame = requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize', () => {
+  if (view && started && !playing) scheduleFrame();
+});
+
 function frame(now) {
-  const dt = Math.min(0.072, (now - previousTime) / 1000);
+  pendingFrame = null;
+  const dt = started && !playing ? 0 : Math.max(0, Math.min(0.072, (now - previousTime) / 1000));
   previousTime = now;
   if (playing || !started) time += dt;
   if (playing) step(dt);
@@ -466,7 +518,7 @@ function frame(now) {
   if (heightGuide.textContent !== direction) heightGuide.textContent = direction;
   heightGuide.hidden = !direction;
   view.draw(flight, time, dt, total, destination, progress, started);
-  requestAnimationFrame(frame);
+  if (playing || !started) scheduleFrame();
 }
 
 async function loadMeadow() {
@@ -478,7 +530,7 @@ async function loadMeadow() {
     begin.textContent = levelIndex > 0 ? 'Continue drifting' : 'Begin drifting';
     byId('level-map').disabled = false;
     previousTime = performance.now();
-    requestAnimationFrame(frame);
+    scheduleFrame();
   } catch (error) {
     console.error(error);
     const explanation = byId('start-error');
